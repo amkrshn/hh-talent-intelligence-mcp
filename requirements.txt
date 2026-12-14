@@ -1,0 +1,6 @@
+mcp==2.3.0
+httpx>=0.28.1,<0.29
+uvicorn>=0.38,<1
+pydantic-settings>=2.11,<3
+cryptography>=46,<47
+python-multipart>=0.0.20,<1
