@@ -7,6 +7,7 @@ from mcp.server.auth.provider import AuthorizationParams
 from mcp.shared.auth import OAuthClientInformationFull
 
 from app.db import Database
+from app.hh_client import HHError
 from app.mcp_oauth import PersistentOAuthProvider
 from app.security import SecretBox, hash_password
 from app.service import TalentService
@@ -122,6 +123,57 @@ async def test_resume_watch_strips_personal_data(tmp_path):
     text = row["projection_json"]
     assert "Иван" not in text and "secret" not in text and '"age"' not in text
     assert "Агро" in text
+
+
+@pytest.mark.asyncio
+async def test_competitor_signals_after_baseline(tmp_path):
+    settings = make_settings(tmp_path)
+    db = Database(settings.database_path)
+    hh = FakeHH()
+    service = TalentService(settings, db, hh)
+    service.upsert_competitor("42", "АгроХолдинг", priority_areas=["1"])
+    service.set_salary_reference("оператор дронов", salary_to=100000, area_id="1")
+    watch = service.create_watch("vacancies", "Конкурент", {"employer_id": "42"}, 15)
+
+    await service.run_watch(watch["id"])
+    assert service.competitor_signals()["total"] == 0
+
+    new_vacancy = vacancy("2", name="Оператор дронов")
+    new_vacancy["salary"] = {"from": 110000, "to": 120000, "currency": "RUR"}
+    hh.items = [new_vacancy, hh.items[0]]
+    await service.run_watch(watch["id"])
+    signals = service.competitor_signals()
+    assert signals["counts"] == {"region_overlap": 1, "new_role": 1, "salary_above_reference": 1}
+    salary = next(x for x in signals["items"] if x["type"] == "salary_above_reference")
+    assert salary["change_pct"] == 20.0
+    assert salary["threshold_pct"] == 10
+
+
+@pytest.mark.asyncio
+async def test_competitor_vacancy_disappearance_signal(tmp_path):
+    settings = make_settings(tmp_path)
+    db = Database(settings.database_path)
+    hh = FakeHH()
+    service = TalentService(settings, db, hh)
+    service.upsert_competitor("42", "АгроХолдинг")
+    watch = service.create_watch("vacancies", "Конкурент", {"employer_id": "42"}, 15)
+    await service.run_watch(watch["id"])
+
+    class GoneHH(FakeHH):
+        async def request(self, method, path, **kwargs):
+            if path == "/vacancies/1":
+                raise HHError("Не найдено", 404)
+            return await super().request(method, path, **kwargs)
+
+    service.hh = GoneHH()
+    result = await service.check_vacancy_lifecycle(10)
+    assert result["not_found"] == 1
+    signals = service.competitor_signals()
+    assert signals["counts"] == {"vacancy_disappeared": 1}
+    assert signals["items"][0]["lifecycle_status"] == "not_found"
+    assert await service.check_vacancy_lifecycle(10) == {
+        "checked": 0, "active_observed": 0, "archived": 0, "not_found": 0, "temporarily_unavailable": 0
+    }
 
 
 @pytest.mark.asyncio
