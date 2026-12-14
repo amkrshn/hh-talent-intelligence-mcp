@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     hh_request_interval_seconds: float = Field(default=0.25, ge=0.05, le=10)
     hh_enrich_details: bool = True
     hh_max_details_per_run: int = Field(default=100, ge=0, le=500)
+    hh_lifecycle_interval_minutes: int = Field(default=360, ge=15, le=10080)
+    hh_lifecycle_check_limit: int = Field(default=50, ge=1, le=200)
 
     token_encryption_key: str = ""
     webhook_secret: str = ""

@@ -47,6 +47,9 @@ CREATE TABLE IF NOT EXISTS vacancies (
     alternate_url TEXT,
     first_seen_at TEXT NOT NULL,
     last_seen_at TEXT NOT NULL,
+    lifecycle_status TEXT NOT NULL DEFAULT 'active_observed',
+    lifecycle_changed_at TEXT,
+    last_checked_at TEXT,
     content_hash TEXT NOT NULL,
     raw_json TEXT NOT NULL
 );
@@ -108,6 +111,27 @@ CREATE TABLE IF NOT EXISTS watch_resumes (
     PRIMARY KEY(watch_id, resume_id),
     FOREIGN KEY(watch_id) REFERENCES watches(id) ON DELETE CASCADE,
     FOREIGN KEY(resume_id) REFERENCES resumes(id)
+);
+CREATE TABLE IF NOT EXISTS competitors (
+    employer_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    priority_areas_json TEXT NOT NULL DEFAULT '[]',
+    role_aliases_json TEXT NOT NULL DEFAULT '{}',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    baseline_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS salary_references (
+    role TEXT NOT NULL,
+    area_id TEXT NOT NULL DEFAULT '',
+    currency TEXT NOT NULL DEFAULT 'RUR',
+    salary_from REAL,
+    salary_to REAL,
+    threshold_pct REAL NOT NULL DEFAULT 10,
+    review_days INTEGER NOT NULL DEFAULT 14,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(role, area_id, currency)
 );
 CREATE TABLE IF NOT EXISTS events (
     id TEXT PRIMARY KEY,
@@ -183,6 +207,17 @@ class Database:
     def init(self) -> None:
         with self.connection() as conn:
             conn.executescript(SCHEMA)
+            # Миграции для баз, созданных версией 1.0.0.
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(vacancies)")}
+            if "lifecycle_status" not in columns:
+                conn.execute("ALTER TABLE vacancies ADD COLUMN lifecycle_status TEXT NOT NULL DEFAULT 'active_observed'")
+            if "lifecycle_changed_at" not in columns:
+                conn.execute("ALTER TABLE vacancies ADD COLUMN lifecycle_changed_at TEXT")
+            if "last_checked_at" not in columns:
+                conn.execute("ALTER TABLE vacancies ADD COLUMN last_checked_at TEXT")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_vacancies_lifecycle ON vacancies(archived, last_checked_at)"
+            )
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> int:
         with self.connection() as conn:
