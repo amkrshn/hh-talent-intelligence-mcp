@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import re
 import uuid
 from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
@@ -46,6 +47,34 @@ def _json(value: Any) -> str:
 def _dt(value: str) -> datetime:
     parsed = datetime.fromisoformat(value)
     return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+def _normalized(value: Any) -> str:
+    text = str(value or "").lower().replace("ё", "е")
+    return re.sub(r"[^a-zа-я0-9]+", " ", text).strip()
+
+
+def _canonical_role(value: Any, aliases: dict[str, Any] | None = None) -> str:
+    normalized = _normalized(value)
+    normalized_aliases = {_normalized(key): _normalized(target) for key, target in (aliases or {}).items()}
+    return normalized_aliases.get(normalized, normalized)
+
+
+def _area_matches(area: dict[str, Any], configured: list[str]) -> bool:
+    area_id, area_name = str(area.get("id") or ""), _normalized(area.get("name"))
+    return any(str(item) == area_id or _normalized(item) == area_name for item in configured)
+
+
+def _salary_numbers(salary: dict[str, Any] | None) -> tuple[float | None, float | None, str | None]:
+    if not isinstance(salary, dict):
+        return None, None, None
+    def number(key: str) -> float | None:
+        value = salary.get(key)
+        return float(value) if isinstance(value, (int, float)) else None
+    currency = salary.get("currency")
+    if isinstance(currency, dict):
+        currency = currency.get("code") or currency.get("abbr")
+    return number("from"), number("to"), str(currency) if currency else None
 
 
 def _params(query: dict[str, Any], allowed: set[str], pagination: bool = True) -> list[tuple[str, Any]]:
@@ -99,6 +128,88 @@ class TalentService:
                 "Персональный инициатор подтверждается только для собственного работодателя по manager_id.",
                 "Поиск hh.ru ограничен глубиной 2000 результатов; широкие запросы следует разбивать.",
             ],
+        }
+
+    @staticmethod
+    def _competitor(row: dict[str, Any]) -> dict[str, Any]:
+        row["priority_areas"] = json.loads(row.pop("priority_areas_json"))
+        row["role_aliases"] = json.loads(row.pop("role_aliases_json"))
+        row["enabled"] = bool(row["enabled"])
+        return row
+
+    def upsert_competitor(
+        self,
+        employer_id: str,
+        name: str,
+        priority_areas: list[str] | None = None,
+        role_aliases: dict[str, str] | None = None,
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        employer_id, name = employer_id.strip(), name.strip()
+        if not employer_id or not name:
+            raise ValueError("Укажите employer_id и название конкурента")
+        priority_areas = [str(x).strip() for x in (priority_areas or []) if str(x).strip()]
+        role_aliases = role_aliases or {}
+        if len(priority_areas) > 50 or len(role_aliases) > 200:
+            raise ValueError("Не более 50 приоритетных регионов и 200 алиасов ролей")
+        old = self.db.one("SELECT * FROM competitors WHERE employer_id=?", (employer_id,))
+        baseline_at = old.get("baseline_at") if old else None
+        if not old:
+            existing = self.db.one(
+                "SELECT MAX(first_seen_at) AS baseline_at FROM vacancies WHERE employer_id=?", (employer_id,)
+            )
+            baseline_at = existing["baseline_at"] if existing else None
+        now = utcnow()
+        self.db.execute(
+            """INSERT INTO competitors(employer_id,name,priority_areas_json,role_aliases_json,enabled,
+               baseline_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)
+               ON CONFLICT(employer_id) DO UPDATE SET name=excluded.name,
+               priority_areas_json=excluded.priority_areas_json,role_aliases_json=excluded.role_aliases_json,
+               enabled=excluded.enabled,updated_at=excluded.updated_at""",
+            (
+                employer_id, name[:200], _json(priority_areas), _json(role_aliases), int(enabled),
+                baseline_at, old["created_at"] if old else now, now,
+            ),
+        )
+        return self._competitor(self.db.one("SELECT * FROM competitors WHERE employer_id=?", (employer_id,)))
+
+    def list_competitors(self) -> list[dict[str, Any]]:
+        return [
+            self._competitor(row)
+            for row in self.db.query("SELECT * FROM competitors ORDER BY name")
+        ]
+
+    def set_salary_reference(
+        self,
+        role: str,
+        salary_from: float | None = None,
+        salary_to: float | None = None,
+        area_id: str | None = None,
+        currency: str = "RUR",
+        threshold_pct: float = 10,
+        review_days: int = 14,
+    ) -> dict[str, Any]:
+        role = _normalized(role)
+        area_id = str(area_id or "").strip()
+        currency = currency.strip().upper()
+        if not role or not currency or (salary_from is None and salary_to is None):
+            raise ValueError("Укажите роль, валюту и хотя бы одну границу вашей вилки")
+        if any(x is not None and x <= 0 for x in (salary_from, salary_to)):
+            raise ValueError("Значения вилки должны быть положительными")
+        if not 0 <= threshold_pct <= 100 or not 1 <= review_days <= 90:
+            raise ValueError("threshold_pct=0..100, review_days=1..90")
+        self.db.execute(
+            """INSERT INTO salary_references(role,area_id,currency,salary_from,salary_to,threshold_pct,review_days,updated_at)
+               VALUES(?,?,?,?,?,?,?,?)
+               ON CONFLICT(role,area_id,currency) DO UPDATE SET salary_from=excluded.salary_from,
+               salary_to=excluded.salary_to,threshold_pct=excluded.threshold_pct,
+               review_days=excluded.review_days,updated_at=excluded.updated_at""",
+            (role, area_id, currency, salary_from, salary_to, threshold_pct, review_days, utcnow()),
+        )
+        return {
+            "role": role, "area_id": area_id or None, "currency": currency,
+            "salary_from": salary_from, "salary_to": salary_to,
+            "threshold_pct": threshold_pct, "review_days": review_days,
         }
 
     async def search_vacancies(self, query: dict[str, Any]) -> dict[str, Any]:
@@ -216,6 +327,7 @@ class TalentService:
                 await self.run_watch(row["id"])
             except Exception:
                 logger.exception("Watch %s failed", row["id"])
+        await self.run_due_lifecycle_checks()
 
     def _upsert_vacancy(self, raw: dict[str, Any], observed_at: str | None = None) -> dict[str, Any]:
         projection = vacancy_projection(raw)
@@ -363,6 +475,19 @@ class TalentService:
                         new_items.append(result["vacancy"])
             page += 1
         truncated = bool(found and found > 2000) or page < int(data.get("pages", 1))
+        if baseline:
+            baseline_completed_at = utcnow()
+            employer_rows = self.db.query(
+                """SELECT DISTINCT v.employer_id FROM vacancies v
+                   JOIN watch_vacancies wv ON wv.vacancy_id=v.id
+                   WHERE wv.watch_id=? AND v.employer_id IS NOT NULL""",
+                (watch["id"],),
+            )
+            for employer_row in employer_rows:
+                self.db.execute(
+                    "UPDATE competitors SET baseline_at=COALESCE(baseline_at,?) WHERE employer_id=?",
+                    (baseline_completed_at, employer_row["employer_id"]),
+                )
         return {
             "watch_id": watch["id"], "kind": "vacancies", "baseline": baseline, "found": found,
             "matched": matched, "new_in_watch": 0 if baseline else new_count, "changed": changed,
@@ -581,6 +706,200 @@ class TalentService:
             "observed_vacancies": vacancy_count, "observed_resumes": resume_count,
             "resumes_per_vacancy": round(resume_count / vacancy_count, 3) if vacancy_count else None,
             "coverage_warning": "Это индекс по наблюдаемой выборке, не полная статистика hh.ru; настройте сопоставимые наблюдения вакансий и резюме",
+        }
+
+    async def check_vacancy_lifecycle(self, limit: int = 50) -> dict[str, Any]:
+        limit = min(max(limit, 1), 200)
+        rows = self.db.query(
+            """SELECT v.id,v.raw_json,v.lifecycle_status,v.lifecycle_changed_at FROM vacancies v
+               JOIN competitors c ON c.employer_id=v.employer_id
+               WHERE c.enabled=1 AND v.archived=0 AND v.lifecycle_status!='not_found'
+               ORDER BY v.last_checked_at IS NOT NULL,v.last_checked_at LIMIT ?""",
+            (limit,),
+        )
+        result = {"checked": 0, "active_observed": 0, "archived": 0, "not_found": 0, "temporarily_unavailable": 0}
+        for row in rows:
+            vacancy_id = row["id"]
+            old_status = row["lifecycle_status"] or "active_observed"
+            projection = json.loads(row["raw_json"])
+            try:
+                data = await self.hh.request("GET", f"/vacancies/{vacancy_id}")
+                projection = self._upsert_vacancy(data)["vacancy"]
+                status = "archived" if projection["archived"] else "active_observed"
+            except HHError as exc:
+                if exc.status_code == 404:
+                    status = "not_found"
+                elif exc.status_code == 403:
+                    status = "temporarily_unavailable"
+                else:
+                    raise
+            now = utcnow()
+            changed_at = now if status != old_status else row.get("lifecycle_changed_at")
+            self.db.execute(
+                """UPDATE vacancies SET lifecycle_status=?,lifecycle_changed_at=?,last_checked_at=? WHERE id=?""",
+                (status, changed_at, now, vacancy_id),
+            )
+            result["checked"] += 1
+            result[status] += 1
+            if status in {"archived", "not_found"} and old_status != status:
+                employer = projection.get("employer") or {}
+                self.db.execute(
+                    """INSERT OR IGNORE INTO events(id,source,event_type,occurred_at,vacancy_id,employer_id,manager_id,payload_json)
+                       VALUES(?,?,?,?,?,?,?,?)""",
+                    (
+                        uuid.uuid4().hex, "lifecycle", "vacancy.disappeared", now, vacancy_id, employer.get("id"),
+                        projection.get("manager_id"),
+                        _json({
+                            "lifecycle_status": status, "vacancy": projection,
+                            "warning": "Исчезновение вакансии не доказывает заморозку найма или высвобождение сотрудников",
+                        }),
+                    ),
+                )
+        return result
+
+    async def run_due_lifecycle_checks(self) -> dict[str, Any] | None:
+        if not self.db.one("SELECT employer_id FROM competitors WHERE enabled=1 LIMIT 1"):
+            return None
+        row = self.db.one("SELECT value FROM kv WHERE key='lifecycle_last_run'")
+        if row:
+            elapsed = datetime.now(UTC) - _dt(json.loads(row["value"]))
+            if elapsed < timedelta(minutes=self.settings.hh_lifecycle_interval_minutes):
+                return None
+        result = await self.check_vacancy_lifecycle(self.settings.hh_lifecycle_check_limit)
+        self.db.execute(
+            "INSERT INTO kv(key,value) VALUES('lifecycle_last_run',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (_json(utcnow()),),
+        )
+        return result
+
+    def competitor_signals(
+        self, hours: int = 24, employer_id: str | None = None, limit: int = 200
+    ) -> dict[str, Any]:
+        if not 1 <= hours <= 8760 or not 1 <= limit <= 500:
+            raise ValueError("hours=1..8760, limit=1..500")
+        competitors = [x for x in self.list_competitors() if x["enabled"]]
+        if employer_id:
+            competitors = [x for x in competitors if x["employer_id"] == str(employer_id)]
+        configs = {x["employer_id"]: x for x in competitors}
+        signals: list[dict[str, Any]] = []
+        since = datetime.now(UTC) - timedelta(hours=hours)
+
+        disappeared = self.db.query(
+            "SELECT * FROM events WHERE event_type='vacancy.disappeared' ORDER BY occurred_at DESC"
+        )
+        for event in disappeared:
+            if event["employer_id"] not in configs or _dt(event["occurred_at"]) < since:
+                continue
+            payload = json.loads(event["payload_json"])
+            vacancy = payload.get("vacancy") or {}
+            signals.append({
+                "type": "vacancy_disappeared", "occurred_at": event["occurred_at"],
+                "employer_id": event["employer_id"],
+                "employer_name": configs[event["employer_id"]]["name"],
+                "vacancy_id": event["vacancy_id"], "role": vacancy.get("name"),
+                "area": vacancy.get("area"), "lifecycle_status": payload.get("lifecycle_status"),
+                "interpretation": "Сигнал для проверки: закрытие, завершение найма, модерация или скрытие — не доказательство заморозки",
+            })
+
+        history = self.db.query(
+            "SELECT id,employer_id,raw_json,first_seen_at FROM vacancies ORDER BY first_seen_at"
+        )
+        prior_roles: dict[str, set[str]] = {}
+        for row in history:
+            config = configs.get(row["employer_id"])
+            if not config:
+                continue
+            vacancy = json.loads(row["raw_json"])
+            first_seen = _dt(row["first_seen_at"])
+            role = _canonical_role(vacancy.get("name"), config["role_aliases"])
+            baseline_at = config.get("baseline_at")
+            if baseline_at and first_seen <= _dt(baseline_at):
+                prior_roles.setdefault(row["employer_id"], set()).add(role)
+                continue
+            if first_seen < since:
+                prior_roles.setdefault(row["employer_id"], set()).add(role)
+                continue
+            if not baseline_at:
+                continue
+            known_roles = prior_roles.setdefault(row["employer_id"], set())
+            if role and role not in known_roles:
+                signals.append({
+                    "type": "new_role", "occurred_at": row["first_seen_at"],
+                    "employer_id": row["employer_id"], "employer_name": config["name"],
+                    "vacancy_id": row["id"], "role": vacancy.get("name"), "role_normalized": role,
+                    "area": vacancy.get("area"),
+                    "interpretation": "Роль впервые появилась после базовой линии; запуск направления и горизонт 6–9 месяцев — гипотеза для проверки",
+                })
+            known_roles.add(role)
+            if _area_matches(vacancy.get("area") or {}, config["priority_areas"]):
+                signals.append({
+                    "type": "region_overlap", "occurred_at": row["first_seen_at"],
+                    "employer_id": row["employer_id"], "employer_name": config["name"],
+                    "vacancy_id": row["id"], "role": vacancy.get("name"), "area": vacancy.get("area"),
+                    "interpretation": "Новая вакансия конкурента совпала с вашим приоритетным регионом",
+                })
+
+        references = self.db.query("SELECT * FROM salary_references")
+        snapshots = self.db.query(
+            """SELECT s.id AS snapshot_id,s.captured_at,s.snapshot_json,v.employer_id
+               FROM vacancy_snapshots s JOIN vacancies v ON v.id=s.vacancy_id
+               WHERE s.captured_at>=? ORDER BY s.captured_at""",
+            (since.isoformat(),),
+        )
+        salary_seen: set[tuple[Any, str]] = set()
+        for snapshot in snapshots:
+            config = configs.get(snapshot["employer_id"])
+            if not config or _dt(snapshot["captured_at"]) < since:
+                continue
+            vacancy = json.loads(snapshot["snapshot_json"])
+            role = _canonical_role(vacancy.get("name"), config["role_aliases"])
+            if not role or (snapshot["snapshot_id"], role) in salary_seen:
+                continue
+            salary_from, salary_to, currency = _salary_numbers(vacancy.get("salary"))
+            advertised = max(x for x in (salary_from, salary_to) if x is not None) if salary_from is not None or salary_to is not None else None
+            if advertised is None or not currency:
+                continue
+            matching = []
+            for reference in references:
+                reference_role = _canonical_role(reference["role"], config["role_aliases"])
+                area = vacancy.get("area") or {}
+                if reference_role == role and reference["currency"].upper() == currency.upper() and (
+                    not reference["area_id"] or reference["area_id"] == str(area.get("id") or "")
+                ):
+                    matching.append(reference)
+            matching.sort(key=lambda x: bool(x["area_id"]), reverse=True)
+            if not matching:
+                continue
+            reference = matching[0]
+            own_ceiling = reference["salary_to"] if reference["salary_to"] is not None else reference["salary_from"]
+            if own_ceiling is None:
+                continue
+            change_pct = (advertised / own_ceiling - 1) * 100
+            if change_pct <= reference["threshold_pct"]:
+                continue
+            salary_seen.add((snapshot["snapshot_id"], role))
+            review_deadline = _dt(snapshot["captured_at"]) + timedelta(days=reference["review_days"])
+            signals.append({
+                "type": "salary_above_reference", "occurred_at": snapshot["captured_at"],
+                "employer_id": snapshot["employer_id"], "employer_name": config["name"],
+                "vacancy_id": vacancy.get("id"), "role": vacancy.get("name"), "area": vacancy.get("area"),
+                "currency": currency, "advertised_from": salary_from, "advertised_to": salary_to,
+                "reference_from": reference["salary_from"], "reference_to": reference["salary_to"],
+                "compared_value": advertised, "reference_ceiling": own_ceiling,
+                "change_pct": round(change_pct, 2), "threshold_pct": reference["threshold_pct"],
+                "review_deadline": review_deadline.isoformat(),
+                "interpretation": "Сравнение максимальной опубликованной цифры с верхней границей вашей вилки; проверьте gross/net и занятость",
+            })
+
+        signals.sort(key=lambda x: x["occurred_at"], reverse=True)
+        counts = Counter(x["type"] for x in signals)
+        return {
+            "generated_at": utcnow(), "period_hours": hours, "source": "hh.ru",
+            "competitors": len(competitors),
+            "baseline_pending": [x["employer_id"] for x in competitors if not x.get("baseline_at")],
+            "counts": dict(counts), "total": len(signals), "items": signals[:limit],
+            "coverage_warning": "Только hh.ru. Карьерные страницы и Авито требуют отдельных разрешённых коннекторов",
+            "causality_warning": "Сигналы найма не доказывают запуск продукта, заморозку или высвобождение людей без дополнительной проверки",
         }
 
     async def check_employer_access(self) -> dict[str, Any]:
